@@ -390,6 +390,36 @@ button {
   background: #fbbf24;
 }
 
+/* "Marked correct" check badge */
+.marked-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #10b981;
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 5;
+  opacity: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  transition: transform 0.15s, opacity 0.15s;
+}
+
+.asset-card:hover .marked-badge {
+  opacity: 1;
+}
+
+.marked-badge:hover {
+  transform: scale(1.2);
+}
+
 .asset-card.selected {
   border-color: #4361ee;
   box-shadow: 0 0 8px rgba(67, 97, 238, 0.4);
@@ -806,15 +836,22 @@ button {
 #quickfix-buttons {
   display: flex;
   justify-content: flex-end;
+  gap: 0.5rem;
 }
 
-#quickfix-cancel {
+#quickfix-cancel,
+#quickfix-mark-correct {
   background: #333;
   color: #e0e0e0;
 }
 
-#quickfix-cancel:hover {
+#quickfix-cancel:hover,
+#quickfix-mark-correct:hover {
   background: #444;
+}
+
+#quickfix-mark-correct {
+  margin-right: auto;
 }
 
 /* Timezone modal */
