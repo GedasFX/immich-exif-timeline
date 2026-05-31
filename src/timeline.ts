@@ -8,15 +8,6 @@ let api: ImmichApi;
 let assets: Asset[] = [];
 let selected: Set<number> = new Set();
 let lastClickedIndex: number | null = null;
-let activeTimezones: string[] = [];
-let lastQuickfixTz: string | null = null;
-
-function getLocalTzOffset(): string {
-  const localOffset = -new Date().getTimezoneOffset();
-  const sign = localOffset >= 0 ? '+' : '-';
-  const absMin = Math.abs(localOffset);
-  return `${sign}${String(Math.floor(absMin / 60)).padStart(2, '0')}:${String(absMin % 60).padStart(2, '0')}`;
-}
 
 /** The browser's current IANA timezone, e.g. "Europe/Tallinn". */
 function browserTimeZone(): string {
@@ -39,23 +30,6 @@ function listIanaZones(): string[] {
     'America/Los_Angeles', 'Asia/Dubai', 'Asia/Kolkata', 'Asia/Shanghai',
     'Asia/Tokyo', 'Australia/Sydney',
   ];
-}
-
-function getAllOffsets(): string[] {
-  const offsets: string[] = [];
-  for (let h = -12; h <= 14; h++) {
-    for (const m of [0, 30]) {
-      if (h === -12 && m === 30) continue;
-      if (h === 14 && m === 30) continue;
-      const absH = Math.abs(h);
-      offsets.push(`${h < 0 ? '-' : '+'}${String(absH).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
-    }
-  }
-  return [...new Set(offsets)];
-}
-
-function saveTzPreference() {
-  localStorage.setItem('filename-tzs', JSON.stringify(activeTimezones));
 }
 
 // ---------------------------------------------------------------------------
@@ -393,28 +367,6 @@ function computeOffsetForTzAt(tzName: string, atDate: Date): string | null {
   }
 }
 
-/** Get the GPS-derived timezone offset for an asset at its filename's parsed time. */
-function getGpsTimezoneForAsset(asset: Asset, atDate: Date): { name: string; offset: string } | null {
-  const lat = asset.exifInfo?.latitude;
-  const lon = asset.exifInfo?.longitude;
-  if (lat == null || lon == null) return null;
-
-  const name = getTzNameFromCoords(lat, lon);
-  if (!name) return null;
-
-  const offset = getOffsetForTzAt(name, atDate);
-  if (!offset) return null;
-
-  return { name, offset };
-}
-
-function makeDateWithOffset(year: number, month: number, day: number, hour: number, min: number, sec: number, offset: string): Date {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const iso = `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(min)}:${pad(sec)}${offset}`;
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? new Date(NaN) : d;
-}
-
 /** Extract raw timestamp parts from filename (no timezone applied) */
 function extractFilenameParts(filename: string): [number, number, number, number, number, number] | null {
   const name = filename.replace(/\.[^.]+$/, '');
@@ -470,20 +422,23 @@ async function setMarkedCorrect(asset: Asset, value: boolean): Promise<boolean> 
 }
 
 export interface TzIssue {
-  reason: 'gps' | 'filename';
+  reason: 'gps' | 'filename' | 'time';
   detail: string;
   suggestedIso: string;        // proposed offset-bearing dateTimeOriginal
-  suggestedZone: string | null; // IANA zone when known (GPS), else null
+  suggestedZone: string | null; // IANA zone when known, else null
 }
 
-/** Decide whether a photo's timezone looks wrong, GPS-first:
- *   1. If the photo has GPS, the location's zone is ground truth — warn when the
- *      stored offset differs, and suggest re-tagging to that zone (keeping the
- *      absolute instant). Correctly-tagged photos (incl. Pixel) self-suppress.
- *   2. Otherwise compare against the filename: consistent if it reconciles
- *      under EITHER convention — as a local wall-clock, or as a UTC instant
- *      (e.g. Pixel "PXL_" files). This needs no device detection and avoids
- *      false warnings even when EXIF make/model is stripped.
+const TIME_TOLERANCE_MS = 60_000;
+
+/** Decide whether a photo's timestamp looks wrong. The timezone and the clock
+ *  time are checked independently:
+ *   1. Timezone — if the photo has GPS, the location's zone is ground truth;
+ *      a differing stored offset is flagged with a re-tag suggestion (keeping
+ *      the absolute instant).
+ *   2. Time-of-day — compare the filename against the stored time, reconciling
+ *      under EITHER convention (local wall-clock, or a UTC instant à la Pixel).
+ *      If neither matches it's flagged even when the zone is correct. The fix
+ *      keeps the (confirmed) timezone and sets the clock to the filename.
  *  Returns null when consistent or manually marked correct. */
 function getTimezoneIssue(asset: Asset): TzIssue | null {
   if (isMarkedCorrect(asset)) return null;
@@ -494,37 +449,49 @@ function getTimezoneIssue(asset: Asset): TzIssue | null {
   if (isNaN(instant)) return null;
   const storedOffMin = offsetMinOf(dt);
 
-  // 1. GPS ground truth.
+  // 1. Timezone check — GPS is ground truth for the offset.
+  let zoneConfirmed: string | null = null; // GPS-confirmed correct zone, if any
   const lat = asset.exifInfo?.latitude;
   const lon = asset.exifInfo?.longitude;
   if (lat != null && lon != null) {
     const zone = getTzNameFromCoords(lat, lon);
     const gpsOff = zone ? getOffsetForTzAt(zone, new Date(instant)) : null;
     if (zone && gpsOff != null) {
-      if (offsetMinOf(gpsOff) === storedOffMin) return null; // zone matches location
-      const newWall = localMs(dt) + (offsetMinOf(gpsOff) - storedOffMin) * 60_000;
-      return {
-        reason: 'gps',
-        detail: `Tagged ${offsetLabelOf(dt)} but GPS places it in ${zone} (UTC${gpsOff}).`,
-        suggestedIso: localMsToIso(newWall, gpsOff),
-        suggestedZone: zone,
-      };
+      if (offsetMinOf(gpsOff) !== storedOffMin) {
+        const newWall = localMs(dt) + (offsetMinOf(gpsOff) - storedOffMin) * 60_000;
+        return {
+          reason: 'gps',
+          detail: `Tagged ${offsetLabelOf(dt)} but GPS places it in ${zone} (UTC${gpsOff}).`,
+          suggestedIso: localMsToIso(newWall, gpsOff),
+          suggestedZone: zone,
+        };
+      }
+      zoneConfirmed = zone; // offset matches the location → zone is correct
     }
-    return null; // GPS present but unresolved — don't nag
   }
 
-  // 2. No GPS — reconcile with the filename under EITHER convention.
+  // 2. Time-of-day check — reconcile the filename with the stored time.
   const parts = extractFilenameParts(asset.originalFileName);
   if (!parts) return null;
 
   // Filename digits as a wall-clock instant (Date.UTC of the parsed parts).
   const fileWall = Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5]);
-  if (Math.abs(fileWall - localMs(dt)) <= 60_000) return null; // matches local wall-clock
-  if (Math.abs(fileWall - instant) <= 60_000) return null;     // matches as a UTC instant (Pixel)
+  if (Math.abs(fileWall - localMs(dt)) <= TIME_TOLERANCE_MS) return null; // matches local wall-clock
+  if (Math.abs(fileWall - instant) <= TIME_TOLERANCE_MS) return null;     // matches as a UTC instant (Pixel)
 
-  // Neither matches → most likely the filename is the true local time and the
-  // offset label is wrong. Suggest relabeling so the displayed time equals the
-  // filename while keeping the absolute capture instant.
+  if (zoneConfirmed) {
+    // Timezone is confirmed correct, so the clock time is off. Trust the
+    // filename's wall-clock; keep the (correct) offset — the instant shifts.
+    return {
+      reason: 'time',
+      detail: `Filename time ${formatDateTime(localMsToIso(fileWall, '+00:00'))} differs from stored ${formatDateTime(dt)}.`,
+      suggestedIso: localMsToIso(fileWall, offsetOf(dt)),
+      suggestedZone: zoneConfirmed,
+    };
+  }
+
+  // No GPS confirmation → most likely the offset label is wrong; relabel so the
+  // displayed time equals the filename while keeping the absolute instant.
   const offMin = Math.round((fileWall - instant) / 60_000);
   return {
     reason: 'filename',
@@ -547,75 +514,35 @@ function applyTzSuggestion(asset: Asset, issue: TzIssue) {
   }
 }
 
-/** Populate the timezone add-dropdown and render chips */
-function initTimezoneSelector() {
-  const sel = document.getElementById('tz-add-select') as HTMLSelectElement;
-
-  if (sel.dataset.initialized) {
-    renderTzChips();
-    return;
+/** The distinct timezones currently used across the album, as the labels shown
+ *  on cards (IANA name where known, else "UTC\u00b1HH:MM"), sorted. Each carries the
+ *  IANA zone when known so a pick can be applied DST-aware. */
+function albumTimezones(): { label: string; zone: string | null }[] {
+  const map = new Map<string, string | null>();
+  for (const a of assets) {
+    if (!a.exifInfo?.dateTimeOriginal) continue;
+    const label = tzLabelOf(a);
+    if (!map.has(label)) map.set(label, isIanaName(label) ? label : null);
   }
-  sel.dataset.initialized = 'true';
-
-  const allOffsets = getAllOffsets();
-  for (const offset of allOffsets) {
-    const opt = document.createElement('option');
-    opt.value = offset;
-    opt.textContent = `UTC${offset}`;
-    sel.appendChild(opt);
-  }
-
-  // Load saved or default to local tz
-  const saved = localStorage.getItem('filename-tzs');
-  if (saved) {
-    try { activeTimezones = JSON.parse(saved); } catch { activeTimezones = [getLocalTzOffset()]; }
-  }
-  if (activeTimezones.length === 0) {
-    activeTimezones = [getLocalTzOffset()];
-    saveTzPreference();
-  }
-
-  sel.addEventListener('change', () => {
-    const val = sel.value;
-    if (val && !activeTimezones.includes(val)) {
-      activeTimezones.push(val);
-      saveTzPreference();
-      renderTzChips();
-      renderGrid();
-    }
-    // Reset back to placeholder after a tick so the browser finishes the event
-    setTimeout(() => { sel.value = ''; }, 0);
-  });
-
-  renderTzChips();
+  return [...map.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([label, zone]) => ({ label, zone }));
 }
 
-function renderTzChips() {
-  const container = document.getElementById('tz-chips')!;
-  container.innerHTML = '';
-
-  for (const tz of activeTimezones) {
-    const chip = document.createElement('span');
-    chip.className = 'tz-chip';
-
-    const label = document.createElement('span');
-    label.textContent = `UTC${tz}`;
-    chip.appendChild(label);
-
-    const remove = document.createElement('button');
-    remove.className = 'tz-chip-remove';
-    remove.textContent = '\u00d7';
-    remove.addEventListener('click', () => {
-      activeTimezones = activeTimezones.filter(t => t !== tz);
-      if (activeTimezones.length === 0) activeTimezones = [getLocalTzOffset()];
-      saveTzPreference();
-      renderTzChips();
-      renderGrid();
-    });
-    chip.appendChild(remove);
-
-    container.appendChild(chip);
+/** Re-tag a photo to a timezone while keeping its absolute capture instant.
+ *  `zone` is an IANA name (offset computed DST-aware) or null with an explicit
+ *  offset string. Returns the new offset-bearing ISO + the zone to store. */
+function relabelKeepInstant(asset: Asset, zone: string | null, offsetStr: string | null): { iso: string; zone: string | null } {
+  const dt = asset.exifInfo!.dateTimeOriginal!;
+  const instant = Date.parse(dt);
+  let offMin: number;
+  if (zone) {
+    const off = getOffsetForTzAt(zone, new Date(instant));
+    offMin = off ? offsetMinOf(off) : 0;
+  } else {
+    offMin = offsetMinOf(offsetStr ?? '+00:00');
   }
+  return { iso: localMsToIso(instant + offMin * 60_000, minutesToOffset(offMin)), zone };
 }
 
 export function initTimeline(immichApi: ImmichApi) {
@@ -661,7 +588,6 @@ export async function loadAlbumAssets(albumId: string) {
   const countEl = document.getElementById('asset-count')!;
   countEl.textContent = `(${assets.length} assets)`;
 
-  initTimezoneSelector();
   renderGrid();
   setupKeyboardShortcuts();
   setupSelectFilter();
@@ -909,8 +835,6 @@ function updateSelectionUI() {
 }
 
 function showQuickfixModal(asset: Asset) {
-  const parts = extractFilenameParts(asset.originalFileName);
-
   const modal = document.getElementById('quickfix-modal')!;
   const headingEl = document.querySelector('#quickfix-content h2')!;
   const filenameEl = document.getElementById('quickfix-filename')!;
@@ -933,11 +857,10 @@ function showQuickfixModal(asset: Asset) {
     document.getElementById('quickfix-mark-correct')?.remove();
   };
 
-  /** Persist a fix (offset-bearing ISO + zone) and refresh. */
-  const applyFix = async (btn: HTMLButtonElement, iso: string, zone: string | null) => {
-    const restore = btn.innerHTML;
-    btn.textContent = 'Applying...';
-    btn.setAttribute('disabled', 'true');
+  /** Persist a fix (offset-bearing ISO + zone), keeping the absolute instant. */
+  const applyFix = async (iso: string, zone: string | null, el?: HTMLButtonElement) => {
+    const restore = el?.innerHTML;
+    if (el) { el.textContent = 'Applying...'; el.setAttribute('disabled', 'true'); }
     try {
       await api.updateAssetTimestamp(asset.id, iso);
       if (asset.exifInfo) {
@@ -951,8 +874,7 @@ function showQuickfixModal(asset: Asset) {
       renderGrid();
     } catch (err) {
       alert(`Failed to update: ${err}`);
-      btn.removeAttribute('disabled');
-      btn.innerHTML = restore;
+      if (el && restore !== undefined) { el.removeAttribute('disabled'); el.innerHTML = restore; }
     }
   };
 
@@ -966,46 +888,44 @@ function showQuickfixModal(asset: Asset) {
     timeLabel.className = 'quickfix-time';
     timeLabel.textContent = time;
     btn.append(tzLabel, timeLabel);
-    btn.addEventListener('click', () => applyFix(btn, iso, zone));
+    btn.addEventListener('click', () => applyFix(iso, zone, btn));
     optionsEl.appendChild(btn);
   };
 
   optionsEl.innerHTML = '';
+  const currentDt = asset.exifInfo?.dateTimeOriginal ?? '';
 
-  // 1. The detected suggestion (GPS re-tag or filename-based) — highlighted.
+  // 1. The detected suggestion (re-tag, filename, or clock fix) — highlighted.
   const issue = getTimezoneIssue(asset);
   if (issue) {
-    const label = issue.suggestedZone
-      ? `✨ ${issue.suggestedZone} (UTC${offsetOf(issue.suggestedIso)})`
-      : `✨ Suggested (UTC${offsetOf(issue.suggestedIso)})`;
+    const label = issue.reason === 'time'
+      ? `✨ Set to filename time (UTC${offsetOf(issue.suggestedIso)})`
+      : issue.suggestedZone
+        ? `✨ ${issue.suggestedZone} (UTC${offsetOf(issue.suggestedIso)})`
+        : `✨ Suggested (UTC${offsetOf(issue.suggestedIso)})`;
     addOption(label, formatDateTime(issue.suggestedIso), issue.suggestedIso, issue.suggestedZone, 'quickfix-option-gps');
   }
 
-  // 2. Manual override: interpret the filename in each candidate timezone.
-  if (parts) {
-    const seedDate = makeDateWithOffset(...parts, '+00:00');
-    const gpsTz = !isNaN(seedDate.getTime()) ? getGpsTimezoneForAsset(asset, seedDate) : null;
-
-    const ordered: string[] = [];
-    if (gpsTz) ordered.push(gpsTz.offset);
-    const savedLastTz = lastQuickfixTz || localStorage.getItem('quickfix-last-tz');
-    if (savedLastTz) ordered.push(savedLastTz);
-    ordered.push('+00:00');
-    for (const tz of activeTimezones) ordered.push(tz);
-
-    const seen = new Set<string>();
-    for (const tz of ordered) {
-      if (seen.has(tz)) continue;
-      seen.add(tz);
-      const date = makeDateWithOffset(...parts, tz);
-      if (isNaN(date.getTime())) continue;
-      const iso = partsToIso(parts, tz);
-      const isGps = gpsTz && tz === gpsTz.offset;
-      const label = isGps ? `\u{1F4CD} ${gpsTz!.name} (UTC${tz})` : `UTC${tz}`;
-      // Offset picks have no IANA name (clear it); GPS picks keep the zone name.
-      addOption(label, formatDateTime(iso), iso, isGps ? gpsTz!.name : null,
-        isGps ? 'quickfix-option-gps' : (tz === savedLastTz ? 'quickfix-option-last' : undefined));
+  // 2. Timezones present in the album — relabel keeping the absolute instant.
+  if (currentDt) {
+    for (const { label, zone } of albumTimezones()) {
+      const { iso } = relabelKeepInstant(asset, zone, zone ? null : label.replace(/^UTC/, ''));
+      if (iso === currentDt) continue;                       // already in this zone
+      if (issue && iso === issue.suggestedIso) continue;     // dedupe with suggestion
+      addOption(label, formatDateTime(iso), iso, zone);
     }
+
+    // 3. "Other…" — apply any IANA zone not present in the album.
+    const other = document.createElement('select');
+    other.className = 'quickfix-other';
+    other.add(new Option('Other timezone…', ''));
+    for (const z of listIanaZones()) other.add(new Option(z, z));
+    other.onchange = () => {
+      if (!other.value) return;
+      const { iso, zone } = relabelKeepInstant(asset, other.value, null);
+      applyFix(iso, zone);
+    };
+    optionsEl.appendChild(other);
   }
 
   // "Mark as correct" suppresses the warning without changing anything.

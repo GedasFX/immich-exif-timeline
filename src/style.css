@@ -110,64 +110,6 @@ button {
   font-size: 0.875rem;
 }
 
-#tz-picker {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-
-#tz-label {
-  font-size: 0.8rem;
-  color: #aaa;
-  white-space: nowrap;
-}
-
-#tz-chips {
-  display: flex;
-  gap: 0.3rem;
-  flex-wrap: wrap;
-}
-
-.tz-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.2rem;
-  padding: 0.2rem 0.4rem;
-  background: #2a2a4a;
-  border: 1px solid #4361ee;
-  border-radius: 4px;
-  font-size: 0.75rem;
-  color: #c0c8e0;
-  white-space: nowrap;
-}
-
-.tz-chip-remove {
-  background: none;
-  border: none;
-  color: #888;
-  font-size: 0.85rem;
-  padding: 0 0.15rem;
-  cursor: pointer;
-  line-height: 1;
-}
-
-.tz-chip-remove:hover {
-  color: #f44336;
-}
-
-#tz-add-select {
-  padding: 0.3rem;
-  border: 1px solid #333;
-  border-radius: 6px;
-  background: #1a1a2e;
-  color: #e0e0e0;
-  font-size: 0.75rem;
-  min-width: 80px;
-  position: relative;
-  z-index: 10;
-}
-
 /* Select-by-filter dropdown */
 #select-filter {
   position: relative;
@@ -234,7 +176,7 @@ button {
 }
 
 #autofix-all-btn {
-  margin-left: 0.5rem;
+  margin-left: auto;
   background: #f59e0b;
   color: #000;
   font-weight: 600;
@@ -804,6 +746,21 @@ button {
 
 .quickfix-option-last {
   border-color: #f59e0b;
+}
+
+.quickfix-other {
+  width: 100%;
+  padding: 0.6rem 0.8rem;
+  background: #1a1a2e;
+  border: 1px solid #333;
+  border-radius: 6px;
+  color: #e0e0e0;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.quickfix-other:hover {
+  border-color: #4361ee;
 }
 
 .quickfix-option-gps {
