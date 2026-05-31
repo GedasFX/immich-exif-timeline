@@ -44,13 +44,28 @@ async function connect() {
     return;
   }
 
-  localStorage.setItem('immich-key', apiKey);
+  // ping() hits an unauthenticated endpoint, so it can't validate the key.
+  // Loading albums is the first authenticated call — treat its success as the
+  // real connection check and surface auth/scope failures here.
+  initTimeline(api);
+  try {
+    await loadAlbums();
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes('401') || msg.includes('403')) {
+      statusEl.textContent = 'Invalid API key or missing scopes (needs album.read, asset.read, asset.view, asset.update)';
+    } else {
+      statusEl.textContent = `Failed to load albums: ${msg}`;
+    }
+    statusEl.className = 'error';
+    albumBar.classList.add('hidden');
+    api = null;
+    return;
+  }
 
+  localStorage.setItem('immich-key', apiKey);
   statusEl.textContent = 'Connected';
   statusEl.className = 'success';
-
-  initTimeline(api);
-  await loadAlbums();
 }
 
 async function loadAlbums() {

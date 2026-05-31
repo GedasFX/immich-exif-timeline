@@ -1,6 +1,6 @@
 import { ImmichApi } from './immich-api';
 import type { Asset } from './immich-api';
-import { formatDateTime, getAssets } from './timeline';
+import { formatDateTime, getAssets, localMs, localMsToIso, offsetOf } from './timeline';
 
 export function showSliderModal(
   api: ImmichApi,
@@ -13,11 +13,12 @@ export function showSliderModal(
   const slider = document.getElementById('timestamp-slider') as HTMLInputElement;
   const newTimestampDisplay = document.getElementById('new-timestamp-display')!;
 
+  // Work in local wall-clock space (matches how the grid sorts and displays).
   const beforeTime = beforeAsset?.exifInfo?.dateTimeOriginal
-    ? new Date(beforeAsset.exifInfo.dateTimeOriginal).getTime()
+    ? localMs(beforeAsset.exifInfo.dateTimeOriginal)
     : null;
   const afterTime = afterAsset?.exifInfo?.dateTimeOriginal
-    ? new Date(afterAsset.exifInfo.dateTimeOriginal).getTime()
+    ? localMs(afterAsset.exifInfo.dateTimeOriginal)
     : null;
 
   let minTime: number;
@@ -136,14 +137,17 @@ export function showSliderModal(
     try {
       for (let i = 0; i < count; i++) {
         const asset = movedAssets[i];
-        const newTime = new Date(timestamps[i]).toISOString();
+        // Keep each photo's own timezone; only its wall-clock position moves.
+        const offset = offsetOf(asset.exifInfo?.dateTimeOriginal ?? '');
+        const newTime = localMsToIso(timestamps[i], offset);
 
         await api.updateAssetTimestamp(asset.id, newTime);
 
         if (asset.exifInfo) {
           asset.exifInfo.dateTimeOriginal = newTime;
+          asset.exifInfo.timeZone = null; // offset now lives in dateTimeOriginal
         } else {
-          asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null };
+          asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null, timeZone: null };
         }
 
         if (isMulti) {
@@ -151,7 +155,7 @@ export function showSliderModal(
         }
       }
 
-      // Re-sort
+      // Re-sort by local wall-clock (newest first, undated last)
       const allAssets = getAssets();
       allAssets.sort((a, b) => {
         const dateA = a.exifInfo?.dateTimeOriginal;
@@ -159,7 +163,7 @@ export function showSliderModal(
         if (!dateA && !dateB) return 0;
         if (!dateA) return 1;
         if (!dateB) return -1;
-        return new Date(dateB).getTime() - new Date(dateA).getTime();
+        return localMs(dateB) - localMs(dateA);
       });
 
       cleanup();

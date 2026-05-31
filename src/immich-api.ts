@@ -15,6 +15,9 @@ export interface ExifInfo {
   model: string | null;
   latitude: number | null;
   longitude: number | null;
+  // Immich serializes dateTimeOriginal as a UTC instant; the real zone lives here
+  // (IANA name like "Europe/Berlin" or an offset like "UTC+2"/"+02:00").
+  timeZone: string | null;
 }
 
 export interface Asset {
@@ -23,6 +26,8 @@ export interface Asset {
   exifInfo: ExifInfo | null;
   thumbhash: string | null;
   type: string;
+  // Precomputed local wall-clock time (the time as Immich displays it).
+  localDateTime: string | null;
 }
 
 export class ImmichApi {

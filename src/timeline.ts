@@ -18,6 +18,29 @@ function getLocalTzOffset(): string {
   return `${sign}${String(Math.floor(absMin / 60)).padStart(2, '0')}:${String(absMin % 60).padStart(2, '0')}`;
 }
 
+/** The browser's current IANA timezone, e.g. "Europe/Tallinn". */
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** All IANA zone names for the picker, with a small fallback for old engines. */
+function listIanaZones(): string[] {
+  const sv = (Intl as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf;
+  if (typeof sv === 'function') {
+    try { return sv('timeZone'); } catch { /* fall through */ }
+  }
+  return [
+    'UTC', 'Europe/London', 'Europe/Berlin', 'Europe/Helsinki', 'Europe/Tallinn',
+    'Europe/Moscow', 'America/New_York', 'America/Chicago', 'America/Denver',
+    'America/Los_Angeles', 'Asia/Dubai', 'Asia/Kolkata', 'Asia/Shanghai',
+    'Asia/Tokyo', 'Australia/Sydney',
+  ];
+}
+
 function getAllOffsets(): string[] {
   const offsets: string[] = [];
   for (let h = -12; h <= 14; h++) {
@@ -35,6 +58,183 @@ function saveTzPreference() {
   localStorage.setItem('filename-tzs', JSON.stringify(activeTimezones));
 }
 
+// ---------------------------------------------------------------------------
+// Local-time helpers.
+//
+// Immich models a photo's time as a wall-clock time plus a UTC offset (the
+// `dateTimeOriginal` string carries both, e.g. "2024-01-15T17:00:00+09:00").
+// We display and sort by that embedded wall-clock — NOT the browser's local
+// time — so timezone edits are visible and ordering matches Immich's timeline.
+// ---------------------------------------------------------------------------
+
+/** Parse the offset (in minutes) embedded at the end of an ISO datetime string.
+ *  "Z" or no offset → 0. Accepts plain offset strings too ("+09:00"). */
+function offsetMinOf(iso: string): number {
+  const m = iso.trim().match(/([+-])(\d{2}):?(\d{2})$/);
+  if (!m) return 0;
+  return (m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +m[3]);
+}
+
+/** Extract the wall-clock Y/M/D H:M:S from an ISO string (offset ignored). */
+function localPartsOf(iso: string): [number, number, number, number, number, number] | null {
+  const m = iso.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})/);
+  if (!m) return null;
+  return [+m[1], +m[2], +m[3], +m[4], +m[5], +m[6]];
+}
+
+/** Wall-clock instant as a comparable number (the local time treated as if UTC).
+ *  Used as the sort key so photos order by their displayed local time. */
+export function localMs(iso: string): number {
+  const p = localPartsOf(iso);
+  if (!p) return NaN;
+  return Date.UTC(p[0], p[1] - 1, p[2], p[3], p[4], p[5]);
+}
+
+/** Format minutes as an offset string, e.g. 540 → "+09:00". */
+function minutesToOffset(min: number): string {
+  const sign = min < 0 ? '-' : '+';
+  const a = Math.abs(min);
+  return `${sign}${String(Math.floor(a / 60)).padStart(2, '0')}:${String(a % 60).padStart(2, '0')}`;
+}
+
+/** Human label for a photo's offset, e.g. "UTC+09:00". */
+export function offsetLabelOf(iso: string): string {
+  return `UTC${minutesToOffset(offsetMinOf(iso))}`;
+}
+
+/** The offset string of a photo, e.g. "+09:00" (normalising "Z" → "+00:00"). */
+export function offsetOf(iso: string): string {
+  return minutesToOffset(offsetMinOf(iso));
+}
+
+/** True for IANA zone names like "Europe/Berlin", "America/New_York". */
+function isIanaName(tz: string): boolean {
+  return /^[A-Za-z]+\/[A-Za-z0-9_+\-/]+$/.test(tz);
+}
+
+/** Display label for an asset's timezone: Immich's IANA name if it has one,
+ *  else an IANA name inferred from the album's GPS photos (see inferZone),
+ *  else the numeric UTC offset embedded in dateTimeOriginal. */
+function tzLabelOf(asset: Asset): string {
+  const tz = asset.exifInfo?.timeZone;
+  if (tz && isIanaName(tz)) return tz;
+  const inferred = inferZone(asset);
+  if (inferred) return inferred;
+  const dt = asset.exifInfo?.dateTimeOriginal;
+  return dt ? offsetLabelOf(dt) : '';
+}
+
+/** IANA zones the user actually visited (from GPS photos), most-frequent first.
+ *  Stable across edits — GPS coordinates never change — so computed once on load. */
+let albumZones: string[] = [];
+
+function computeAlbumZones() {
+  const counts = new Map<string, number>();
+  for (const a of assets) {
+    const lat = a.exifInfo?.latitude;
+    const lon = a.exifInfo?.longitude;
+    if (lat == null || lon == null) continue;
+    const name = getTzNameFromCoords(lat, lon);
+    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  albumZones = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(e => e[0]);
+}
+
+/** Infer an IANA zone whose offset matches the photo's CURRENT offset, keeping
+ *  the label consistent with the displayed time:
+ *   - GPS photo → its location's zone, but only if that zone's offset matches.
+ *   - No GPS → the first visited zone (albumZones) whose offset matches.
+ *   - No consistent match → null (caller falls back to the raw offset). */
+function inferZone(asset: Asset): string | null {
+  const dt = asset.exifInfo?.dateTimeOriginal;
+  if (!dt) return null;
+  const offMin = offsetMinOf(dt);
+  const at = new Date(Date.parse(dt));
+  if (isNaN(at.getTime())) return null;
+
+  const matches = (zone: string) => {
+    const off = getOffsetForTzAt(zone, at);
+    return off != null && offsetMinOf(off) === offMin;
+  };
+
+  const lat = asset.exifInfo?.latitude;
+  const lon = asset.exifInfo?.longitude;
+  if (lat != null && lon != null) {
+    const gps = getTzNameFromCoords(lat, lon);
+    return gps && matches(gps) ? gps : null;
+  }
+
+  for (const zone of albumZones) {
+    if (matches(zone)) return zone;
+  }
+  return null;
+}
+
+/** Build an offset-bearing ISO string from a wall-clock instant + offset.
+ *  `ms` is a localMs value (wall-clock treated as UTC). */
+export function localMsToIso(ms: number, offset: string): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const off = offset === 'Z' ? '+00:00' : offset;
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}${off}`;
+}
+
+/** Build an offset-bearing ISO string from raw wall-clock parts + offset. */
+function partsToIso(parts: [number, number, number, number, number, number], offset: string): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const off = offset === 'Z' ? '+00:00' : offset;
+  return `${parts[0]}-${pad(parts[1])}-${pad(parts[2])}T${pad(parts[3])}:${pad(parts[4])}:${pad(parts[5])}${off}`;
+}
+
+/** Sort comparator: newest local wall-clock first, undated assets last. */
+function compareByLocal(a: Asset, b: Asset): number {
+  const da = a.exifInfo?.dateTimeOriginal;
+  const db = b.exifInfo?.dateTimeOriginal;
+  if (!da && !db) return 0;
+  if (!da) return 1;
+  if (!db) return -1;
+  return localMs(db) - localMs(da);
+}
+
+/** Resolve a timeZone string ("Europe/Berlin", "UTC+2", "+02:00") to offset minutes. */
+function offsetMinFromTimeZone(tz: string, at: Date): number | null {
+  // Explicit numeric offset, optionally prefixed with UTC/GMT.
+  const m = tz.trim().match(/^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+  if (m) return (m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +(m[3] || 0));
+  // IANA name — resolve via Intl (handles DST at the given instant).
+  const off = getOffsetForTzAt(tz, at);
+  return off ? offsetMinOf(off) : null;
+}
+
+/** Immich serializes `dateTimeOriginal` as a UTC instant and keeps the real
+ *  zone separately (asset.localDateTime wall-clock, exifInfo.timeZone). Fold the
+ *  offset back into dateTimeOriginal so the rest of the app can treat it as a
+ *  single offset-bearing local time. Idempotent. */
+function normalizeAssetTime(asset: Asset) {
+  const dt = asset.exifInfo?.dateTimeOriginal;
+  if (!dt) return;
+
+  const utcMs = Date.parse(dt);
+  if (isNaN(utcMs)) return;
+
+  // Prefer the precomputed local wall-clock; the offset is just local − UTC.
+  const local = asset.localDateTime;
+  if (local && localPartsOf(local)) {
+    const offsetMin = Math.round((localMs(local) - utcMs) / 60_000);
+    asset.exifInfo!.dateTimeOriginal = partsToIso(localPartsOf(local)!, minutesToOffset(offsetMin));
+    return;
+  }
+
+  // Fall back to the timeZone string.
+  if (asset.exifInfo?.timeZone) {
+    const offsetMin = offsetMinFromTimeZone(asset.exifInfo.timeZone, new Date(utcMs));
+    if (offsetMin != null && !isNaN(offsetMin)) {
+      asset.exifInfo.dateTimeOriginal = localMsToIso(utcMs + offsetMin * 60_000, minutesToOffset(offsetMin));
+    }
+  }
+  // Otherwise leave it as UTC — we have nothing better to go on.
+}
+
 /** Resolve GPS coords to IANA timezone name (e.g. "America/New_York"). */
 function getTzNameFromCoords(lat: number, lon: number): string | null {
   try {
@@ -44,9 +244,21 @@ function getTzNameFromCoords(lat: number, lon: number): string | null {
   }
 }
 
+const offsetCache = new Map<string, string | null>();
+
 /** Compute the UTC offset string ("+HH:MM") for an IANA timezone at a given moment.
- *  Accounts for DST since the offset varies across the year. */
+ *  Accounts for DST since the offset varies across the year. Memoized per
+ *  (zone, year-month) since the offset only changes at DST boundaries. */
 function getOffsetForTzAt(tzName: string, atDate: Date): string | null {
+  const key = `${tzName}|${atDate.getUTCFullYear()}-${atDate.getUTCMonth()}`;
+  const cached = offsetCache.get(key);
+  if (cached !== undefined) return cached;
+  const result = computeOffsetForTzAt(tzName, atDate);
+  offsetCache.set(key, result);
+  return result;
+}
+
+function computeOffsetForTzAt(tzName: string, atDate: Date): string | null {
   try {
     const fmt = new Intl.DateTimeFormat('en', { timeZone: tzName, timeZoneName: 'longOffset' });
     const part = fmt.formatToParts(atDate).find(p => p.type === 'timeZoneName');
@@ -227,15 +439,14 @@ export async function loadAlbumAssets(albumId: string) {
 
   const rawAssets = await api.getAlbumAssets(albumId);
 
-  // Sort descending (newest first), nulls at end
-  assets = rawAssets.sort((a, b) => {
-    const dateA = a.exifInfo?.dateTimeOriginal;
-    const dateB = b.exifInfo?.dateTimeOriginal;
-    if (!dateA && !dateB) return 0;
-    if (!dateA) return 1;
-    if (!dateB) return -1;
-    return new Date(dateB).getTime() - new Date(dateA).getTime();
-  });
+  // Fold each photo's real offset into dateTimeOriginal (Immich sends it as UTC).
+  rawAssets.forEach(normalizeAssetTime);
+
+  // Sort descending (newest first by local wall-clock), nulls at end
+  assets = rawAssets.sort(compareByLocal);
+
+  // Build the visited-zone palette used to infer IANA names for offset-only photos.
+  computeAlbumZones();
 
   selected.clear();
 
@@ -261,15 +472,20 @@ function setupKeyboardShortcuts() {
 function getDateKey(asset: Asset): string {
   const dt = asset.exifInfo?.dateTimeOriginal;
   if (!dt) return 'Unknown date';
-  const d = new Date(dt);
+  const p = localPartsOf(dt);
+  if (!p) return 'Unknown date';
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${p[0]}-${pad(p[1])}-${pad(p[2])}`;
 }
 
 function formatDateHeading(key: string): string {
   if (key === 'Unknown date') return key;
   const d = new Date(key + 'T00:00:00');
   return d.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+}
+
+function getSelectedAssets(): Asset[] {
+  return [...selected].map(i => assets[i]).filter(Boolean);
 }
 
 function getSelectedMismatches(): { asset: Asset; date: Date }[] {
@@ -301,7 +517,7 @@ async function autofixSelected() {
   // Fallback timezone if GPS isn't available for a given asset
   const fallbackTz = lastQuickfixTz || localStorage.getItem('quickfix-last-tz') || activeTimezones[0] || getLocalTzOffset();
 
-  const mismatches: { asset: Asset; date: Date }[] = [];
+  const mismatches: { asset: Asset; iso: string }[] = [];
   for (const i of selected) {
     const asset = assets[i];
     const parts = extractFilenameParts(asset.originalFileName);
@@ -318,7 +534,8 @@ async function autofixSelected() {
     const exifDt = asset.exifInfo?.dateTimeOriginal;
     const exifTime = exifDt ? new Date(exifDt).getTime() : null;
     if (exifTime === null || Math.abs(d.getTime() - exifTime) > 60_000) {
-      mismatches.push({ asset, date: d });
+      // Tag the filename's wall-clock with the chosen offset (keep local time).
+      mismatches.push({ asset, iso: partsToIso(parts, tz) });
     }
   }
 
@@ -329,14 +546,14 @@ async function autofixSelected() {
 
   for (let i = 0; i < mismatches.length; i++) {
     btn.textContent = `Fixing ${i + 1}/${mismatches.length}...`;
-    const { asset, date } = mismatches[i];
-    const newTime = date.toISOString();
+    const { asset, iso: newTime } = mismatches[i];
     try {
       await api.updateAssetTimestamp(asset.id, newTime);
       if (asset.exifInfo) {
         asset.exifInfo.dateTimeOriginal = newTime;
+        asset.exifInfo.timeZone = null; // offset now lives in dateTimeOriginal
       } else {
-        asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null };
+        asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null, timeZone: null };
       }
     } catch (err) {
       alert(`Failed on ${asset.originalFileName}: ${err}`);
@@ -403,8 +620,12 @@ function updateSelectionUI() {
     }
     toolbar.innerHTML = `
       <span>${selected.size} photo${selected.size > 1 ? 's' : ''} selected — hover between images and click the pin to place</span>
-      <button id="clear-selection-btn">Clear (Esc)</button>
+      <div class="toolbar-actions">
+        <button id="change-tz-btn">Change Timezone</button>
+        <button id="clear-selection-btn">Clear (Esc)</button>
+      </div>
     `;
+    document.getElementById('change-tz-btn')!.onclick = () => showTimezoneModal(getSelectedAssets());
     document.getElementById('clear-selection-btn')!.onclick = clearSelection;
   } else if (toolbar) {
     toolbar.remove();
@@ -427,7 +648,7 @@ function showQuickfixModal(asset: Asset) {
   filenameEl.textContent = asset.originalFileName;
 
   const exifDt = asset.exifInfo?.dateTimeOriginal;
-  currentEl.textContent = exifDt ? `Current EXIF: ${formatDateTime(exifDt)}` : 'No EXIF timestamp';
+  currentEl.textContent = exifDt ? `Current EXIF: ${formatDateTime(exifDt)} ${tzLabelOf(asset)}` : 'No EXIF timestamp';
 
   // Determine GPS-derived timezone (if image has coords)
   const seedDate = makeDateWithOffset(...parts, '+00:00');
@@ -455,6 +676,10 @@ function showQuickfixModal(asset: Asset) {
     const date = makeDateWithOffset(...parts, tz);
     if (isNaN(date.getTime())) continue;
 
+    // Store the filename's wall-clock time tagged with the chosen offset, so
+    // Immich displays the intended local time (rather than its UTC equivalent).
+    const iso = partsToIso(parts, tz);
+
     const btn = document.createElement('button');
     btn.className = 'quickfix-option';
     const isGps = gpsTz && tz === gpsTz.offset;
@@ -467,13 +692,13 @@ function showQuickfixModal(asset: Asset) {
 
     const timeLabel = document.createElement('span');
     timeLabel.className = 'quickfix-time';
-    timeLabel.textContent = formatDateTime(date.toISOString());
+    timeLabel.textContent = formatDateTime(iso);
 
     btn.appendChild(tzLabel);
     btn.appendChild(timeLabel);
 
     btn.addEventListener('click', async () => {
-      const newTime = date.toISOString();
+      const newTime = iso;
       btn.textContent = 'Applying...';
       btn.setAttribute('disabled', 'true');
 
@@ -485,7 +710,7 @@ function showQuickfixModal(asset: Asset) {
         if (asset.exifInfo) {
           asset.exifInfo.dateTimeOriginal = newTime;
         } else {
-          asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null };
+          asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null, timeZone: null };
         }
         resortAssets();
         cleanup();
@@ -514,15 +739,207 @@ function showQuickfixModal(asset: Asset) {
   backdrop.onclick = cleanup;
 }
 
-function resortAssets() {
-  assets.sort((a, b) => {
-    const dateA = a.exifInfo?.dateTimeOriginal;
-    const dateB = b.exifInfo?.dateTimeOriginal;
-    if (!dateA && !dateB) return 0;
-    if (!dateA) return 1;
-    if (!dateB) return -1;
-    return new Date(dateB).getTime() - new Date(dateA).getTime();
+let tzModalOptionsInit = false;
+
+/** Bulk-edit the timezone of the selected photos.
+ *
+ *  The "Shift (hours)" field controls how the displayed wall-clock time moves
+ *  when the new offset is applied:
+ *   - Auto (default): shift = targetOffset − photo's current offset, computed
+ *     per photo, so the absolute instant is preserved (only the label changes).
+ *   - Manual (user types a number): that exact shift is applied to every photo.
+ *     0 means "relabel the timezone only, leave the wall-clock time as-is".
+ */
+function showTimezoneModal(targetAssets: Asset[]) {
+  const modal = document.getElementById('tz-modal')!;
+  const sub = document.getElementById('tz-sub')!;
+  const targetSelect = document.getElementById('tz-target-select') as HTMLSelectElement;
+  const shiftInput = document.getElementById('tz-shift-input') as HTMLInputElement;
+  const resetBtn = document.getElementById('tz-shift-reset') as HTMLButtonElement;
+  const hint = document.getElementById('tz-shift-hint')!;
+  const preview = document.getElementById('tz-preview')!;
+  const cancelBtn = document.getElementById('tz-cancel') as HTMLButtonElement;
+  const applyBtn = document.getElementById('tz-apply') as HTMLButtonElement;
+  const backdrop = document.getElementById('tz-backdrop')!;
+
+  // Only photos with a parseable timestamp can be shifted.
+  const dated = targetAssets.filter(a => {
+    const dt = a.exifInfo?.dateTimeOriginal;
+    return dt && localPartsOf(dt) !== null;
   });
+  const skipped = targetAssets.length - dated.length;
+
+  // Populate the IANA timezone dropdown once.
+  if (!tzModalOptionsInit) {
+    tzModalOptionsInit = true;
+    for (const zone of listIanaZones()) {
+      const opt = document.createElement('option');
+      opt.value = zone;
+      opt.textContent = zone;
+      targetSelect.appendChild(opt);
+    }
+  }
+  // Default to the album's most-visited (inferred) zone, else the browser's zone.
+  targetSelect.value = albumZones[0] || browserTimeZone();
+
+  // The chosen zone's offset (minutes) at a given photo's instant — DST-aware.
+  function targetOffMinFor(a: Asset): number {
+    const dt = a.exifInfo!.dateTimeOriginal!;
+    const off = getOffsetForTzAt(targetSelect.value, new Date(Date.parse(dt)));
+    return off != null ? offsetMinOf(off) : 0;
+  }
+
+  // `dirty` = the user has manually edited the shift field.
+  let dirty = false;
+
+  /** The single shift (hours) that keeps the absolute time, IF every selected
+   *  photo resolves to the same shift. Null when they differ (e.g. across DST). */
+  function autoSharedShift(): number | null {
+    const shifts = new Set(
+      dated.map(a => (targetOffMinFor(a) - offsetMinOf(a.exifInfo!.dateTimeOriginal!)) / 60),
+    );
+    return shifts.size === 1 ? [...shifts][0] : null;
+  }
+
+  function refreshShiftField() {
+    if (dirty) return;
+    const s = autoSharedShift();
+    if (s === null) {
+      shiftInput.value = '';
+      shiftInput.placeholder = 'auto (varies)';
+    } else {
+      shiftInput.value = String(s);
+      shiftInput.placeholder = '';
+    }
+  }
+
+  /** Resulting offset-bearing ISO for one photo under the current settings. */
+  function computeNewIso(a: Asset): string {
+    const dt = a.exifInfo!.dateTimeOriginal!;
+    const targetMin = targetOffMinFor(a);
+    const manual = dirty && shiftInput.value.trim() !== '';
+    const shiftMin = manual
+      ? parseFloat(shiftInput.value) * 60
+      : targetMin - offsetMinOf(dt); // maintain absolute time
+    return localMsToIso(localMs(dt) + shiftMin * 60_000, minutesToOffset(targetMin));
+  }
+
+  function renderHint() {
+    const manual = dirty && shiftInput.value.trim() !== '';
+    if (manual) {
+      const h = parseFloat(shiftInput.value);
+      hint.textContent = h === 0
+        ? 'Relabel timezone only — wall-clock time is left unchanged.'
+        : `Each photo's time is shifted by ${h > 0 ? '+' : ''}${h}h, then tagged with the new offset.`;
+    } else {
+      hint.textContent = 'Keeping the absolute time: the displayed time moves to match the new offset.';
+    }
+  }
+
+  function renderPreview() {
+    preview.innerHTML = '';
+    if (dated.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'tz-preview-empty';
+      empty.textContent = 'None of the selected photos have a timestamp to change.';
+      preview.appendChild(empty);
+      applyBtn.setAttribute('disabled', 'true');
+      return;
+    }
+    applyBtn.removeAttribute('disabled');
+
+    const LIMIT = 12;
+    for (const a of dated.slice(0, LIMIT)) {
+      const dt = a.exifInfo!.dateTimeOriginal!;
+      const newIso = computeNewIso(a);
+
+      const row = document.createElement('div');
+      row.className = 'tz-preview-row';
+
+      const name = document.createElement('span');
+      name.className = 'tz-preview-name';
+      name.textContent = a.originalFileName;
+      name.title = a.originalFileName;
+
+      const oldEl = document.createElement('span');
+      oldEl.className = 'tz-preview-old';
+      oldEl.textContent = `${formatDateTime(dt)} ${tzLabelOf(a)}`;
+
+      const arrow = document.createElement('span');
+      arrow.className = 'tz-preview-arrow';
+      arrow.textContent = '→';
+
+      const newEl = document.createElement('span');
+      newEl.className = 'tz-preview-new';
+      newEl.textContent = `${formatDateTime(newIso)} ${targetSelect.value} (${offsetLabelOf(newIso)})`;
+
+      row.append(name, oldEl, arrow, newEl);
+      preview.appendChild(row);
+    }
+    if (dated.length > LIMIT) {
+      const more = document.createElement('div');
+      more.className = 'tz-preview-more';
+      more.textContent = `…and ${dated.length - LIMIT} more`;
+      preview.appendChild(more);
+    }
+  }
+
+  function update() {
+    refreshShiftField();
+    renderHint();
+    renderPreview();
+  }
+
+  sub.textContent = `${dated.length} photo${dated.length === 1 ? '' : 's'}`
+    + (skipped > 0 ? ` (${skipped} without a timestamp skipped)` : '');
+
+  targetSelect.onchange = update;
+  shiftInput.oninput = () => { dirty = true; renderHint(); renderPreview(); };
+  resetBtn.onclick = () => { dirty = false; update(); };
+
+  update();
+  modal.classList.remove('hidden');
+
+  const cleanup = () => {
+    modal.classList.add('hidden');
+    targetSelect.onchange = null;
+    shiftInput.oninput = null;
+    resetBtn.onclick = null;
+    cancelBtn.onclick = null;
+    applyBtn.onclick = null;
+    backdrop.onclick = null;
+    applyBtn.textContent = 'Apply';
+    applyBtn.removeAttribute('disabled');
+  };
+
+  cancelBtn.onclick = cleanup;
+  backdrop.onclick = cleanup;
+
+  applyBtn.onclick = async () => {
+    const zone = targetSelect.value;
+    applyBtn.setAttribute('disabled', 'true');
+    for (let i = 0; i < dated.length; i++) {
+      applyBtn.textContent = `Applying (${i + 1}/${dated.length})...`;
+      const asset = dated[i];
+      const newTime = computeNewIso(asset);
+      try {
+        await api.updateAssetTimestamp(asset.id, newTime);
+        asset.exifInfo!.dateTimeOriginal = newTime;
+        asset.exifInfo!.timeZone = zone; // render the chosen IANA name
+      } catch (err) {
+        alert(`Failed on ${asset.originalFileName}: ${err}`);
+        break;
+      }
+    }
+    resortAssets();
+    cleanup();
+    selected.clear();
+    renderGrid();
+  };
+}
+
+function resortAssets() {
+  assets.sort(compareByLocal);
 }
 
 function createPinZone(insertIndex: number): HTMLElement {
@@ -585,6 +1002,14 @@ function createAssetCard(asset: Asset, index: number): HTMLElement {
 
   info.appendChild(name);
   info.appendChild(time);
+
+  if (dt) {
+    const offset = document.createElement('span');
+    offset.className = 'asset-offset';
+    offset.textContent = tzLabelOf(asset);
+    info.appendChild(offset);
+  }
+
   card.appendChild(img);
   card.appendChild(info);
 
@@ -650,8 +1075,11 @@ function handleInsert(insertIndex: number) {
   });
 }
 
+/** Format a photo's embedded wall-clock time ("YYYY-MM-DD HH:MM:SS"),
+ *  independent of the browser's timezone. */
 export function formatDateTime(isoString: string): string {
-  const d = new Date(isoString);
+  const p = localPartsOf(isoString);
+  if (!p) return isoString;
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return `${p[0]}-${pad(p[1])}-${pad(p[2])} ${pad(p[3])}:${pad(p[4])}:${pad(p[5])}`;
 }

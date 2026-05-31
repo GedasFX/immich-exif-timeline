@@ -80,6 +80,29 @@
           </div>
         </div>
       </div>
+
+      <div id="tz-modal" class="hidden">
+        <div id="tz-backdrop"></div>
+        <div id="tz-content">
+          <h2>Change Timezone</h2>
+          <div id="tz-sub"></div>
+          <div class="tz-field">
+            <label for="tz-target-select">Target timezone</label>
+            <select id="tz-target-select"></select>
+          </div>
+          <div class="tz-field">
+            <label for="tz-shift-input">Shift (hours)</label>
+            <input type="number" id="tz-shift-input" step="0.25" />
+            <button id="tz-shift-reset" type="button" title="Reset to the value that keeps the absolute time">Auto</button>
+          </div>
+          <div id="tz-shift-hint"></div>
+          <div id="tz-preview"></div>
+          <div id="tz-buttons">
+            <button id="tz-cancel">Cancel</button>
+            <button id="tz-apply">Apply</button>
+          </div>
+        </div>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
