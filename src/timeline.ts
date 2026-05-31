@@ -63,13 +63,14 @@ function saveTzPreference() {
 //
 // Immich models a photo's time as a wall-clock time plus a UTC offset (the
 // `dateTimeOriginal` string carries both, e.g. "2024-01-15T17:00:00+09:00").
-// We display and sort by that embedded wall-clock — NOT the browser's local
-// time — so timezone edits are visible and ordering matches Immich's timeline.
+// We DISPLAY the embedded wall-clock (so timezone edits are visible), but SORT
+// by the absolute UTC instant — the instant is reliable even when a photo's
+// timezone label is wrong, keeping true chronological order.
 // ---------------------------------------------------------------------------
 
 /** Parse the offset (in minutes) embedded at the end of an ISO datetime string.
  *  "Z" or no offset → 0. Accepts plain offset strings too ("+09:00"). */
-function offsetMinOf(iso: string): number {
+export function offsetMinOf(iso: string): number {
   const m = iso.trim().match(/([+-])(\d{2}):?(\d{2})$/);
   if (!m) return 0;
   return (m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +m[3]);
@@ -83,7 +84,7 @@ function localPartsOf(iso: string): [number, number, number, number, number, num
 }
 
 /** Wall-clock instant as a comparable number (the local time treated as if UTC).
- *  Used as the sort key so photos order by their displayed local time. */
+ *  Used for time arithmetic on the displayed local time (shift math, slider). */
 export function localMs(iso: string): number {
   const p = localPartsOf(iso);
   if (!p) return NaN;
@@ -122,6 +123,103 @@ function tzLabelOf(asset: Asset): string {
   if (inferred) return inferred;
   const dt = asset.exifInfo?.dateTimeOriginal;
   return dt ? offsetLabelOf(dt) : '';
+}
+
+type AssetWithDebug = Asset & {
+  _debugRaw?: { localDateTime: string | null; dateTimeOriginal: string | null; timeZone: string | null };
+};
+
+/** A JSON dump of one asset: raw Immich fields (pre-normalization) plus the
+ *  values this app derives from them. For copy-to-clipboard debugging. */
+function buildDebugInfo(asset: Asset): string {
+  const raw = (asset as AssetWithDebug)._debugRaw;
+  const dt = asset.exifInfo?.dateTimeOriginal ?? null;
+  const utcMs = dt ? Date.parse(dt) : NaN;
+  return JSON.stringify({
+    id: asset.id,
+    originalFileName: asset.originalFileName,
+    immichRaw: raw ?? {
+      localDateTime: asset.localDateTime,
+      dateTimeOriginal: dt,
+      timeZone: asset.exifInfo?.timeZone ?? null,
+    },
+    coords: { latitude: asset.exifInfo?.latitude ?? null, longitude: asset.exifInfo?.longitude ?? null },
+    normalized: {
+      dateTimeOriginal: dt,
+      offset: dt ? offsetOf(dt) : null,
+      localWallClock: dt ? formatDateTime(dt) : null,
+      sortKeyLocalMs: dt ? localMs(dt) : null,
+      utcInstant: isNaN(utcMs) ? null : new Date(utcMs).toISOString(),
+    },
+    label: { tzLabel: tzLabelOf(asset), inferredZone: inferZone(asset) },
+    albumZones,
+  }, null, 2);
+}
+
+/** Copy text to the clipboard, with a fallback for non-secure contexts. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+let cardMenuEl: HTMLElement | null = null;
+
+function closeCardMenu() {
+  if (!cardMenuEl) return;
+  cardMenuEl.remove();
+  cardMenuEl = null;
+  document.removeEventListener('click', onDocClickCloseCardMenu, true);
+}
+
+function onDocClickCloseCardMenu(e: MouseEvent) {
+  if (cardMenuEl && !cardMenuEl.contains(e.target as Node)) closeCardMenu();
+}
+
+/** Per-card "⋮" menu. Currently a single "Copy debug info" action. */
+function showCardMenu(anchor: HTMLElement, asset: Asset) {
+  const reopening = cardMenuEl?.dataset.assetId === asset.id;
+  closeCardMenu();
+  if (reopening) return; // clicking ⋮ again closes it
+
+  const menu = document.createElement('div');
+  menu.className = 'card-menu';
+  menu.dataset.assetId = asset.id;
+
+  const copyItem = document.createElement('button');
+  copyItem.className = 'card-menu-item';
+  copyItem.textContent = 'Copy debug info';
+  copyItem.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const ok = await copyText(buildDebugInfo(asset));
+    copyItem.textContent = ok ? 'Copied!' : 'Copy failed';
+    setTimeout(closeCardMenu, 700);
+  });
+  menu.appendChild(copyItem);
+
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.top = `${r.bottom + window.scrollY + 4}px`;
+  menu.style.left = `${r.left + window.scrollX}px`;
+
+  cardMenuEl = menu;
+  // Capture-phase listener so the next click anywhere closes the menu.
+  setTimeout(() => document.addEventListener('click', onDocClickCloseCardMenu, true), 0);
 }
 
 /** IANA zones the user actually visited (from GPS photos), most-frequent first.
@@ -186,14 +284,18 @@ function partsToIso(parts: [number, number, number, number, number, number], off
   return `${parts[0]}-${pad(parts[1])}-${pad(parts[2])}T${pad(parts[3])}:${pad(parts[4])}:${pad(parts[5])}${off}`;
 }
 
-/** Sort comparator: newest local wall-clock first, undated assets last. */
-function compareByLocal(a: Asset, b: Asset): number {
+/** Sort comparator: newest first by true UTC capture instant, undated last.
+ *  Uses the absolute instant (not the wall-clock) so photos stay in real
+ *  chronological order even when a timezone label is wrong — the instant
+ *  embedded in dateTimeOriginal is reliable; only the displayed local time
+ *  is affected by a bad zone. */
+function compareByInstant(a: Asset, b: Asset): number {
   const da = a.exifInfo?.dateTimeOriginal;
   const db = b.exifInfo?.dateTimeOriginal;
   if (!da && !db) return 0;
   if (!da) return 1;
   if (!db) return -1;
-  return localMs(db) - localMs(da);
+  return Date.parse(db) - Date.parse(da);
 }
 
 /** Resolve a timeZone string ("Europe/Berlin", "UTC+2", "+02:00") to offset minutes. */
@@ -439,11 +541,21 @@ export async function loadAlbumAssets(albumId: string) {
 
   const rawAssets = await api.getAlbumAssets(albumId);
 
+  // Capture the untouched Immich fields for the per-card debug dump, since
+  // normalization rewrites dateTimeOriginal in place below.
+  rawAssets.forEach(a => {
+    (a as AssetWithDebug)._debugRaw = {
+      localDateTime: a.localDateTime,
+      dateTimeOriginal: a.exifInfo?.dateTimeOriginal ?? null,
+      timeZone: a.exifInfo?.timeZone ?? null,
+    };
+  });
+
   // Fold each photo's real offset into dateTimeOriginal (Immich sends it as UTC).
   rawAssets.forEach(normalizeAssetTime);
 
   // Sort descending (newest first by local wall-clock), nulls at end
-  assets = rawAssets.sort(compareByLocal);
+  assets = rawAssets.sort(compareByInstant);
 
   // Build the visited-zone palette used to infer IANA names for offset-only photos.
   computeAlbumZones();
@@ -456,9 +568,89 @@ export async function loadAlbumAssets(albumId: string) {
   initTimezoneSelector();
   renderGrid();
   setupKeyboardShortcuts();
+  setupSelectFilter();
 
   const autofixBtn = document.getElementById('autofix-all-btn')!;
   autofixBtn.onclick = autofixSelected;
+}
+
+let selectFilterInit = false;
+
+/** "Select ▾" dropdown — currently offers "select all with timezone", whose
+ *  values are the distinct timezone labels present in the loaded album. */
+function setupSelectFilter() {
+  const btn = document.getElementById('select-filter-btn')!;
+  const menu = document.getElementById('select-filter-menu')!;
+  btn.classList.remove('hidden');
+
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    if (!menu.classList.contains('hidden')) {
+      menu.classList.add('hidden');
+      return;
+    }
+    buildSelectFilterMenu(menu);
+    menu.classList.remove('hidden');
+  };
+
+  if (!selectFilterInit) {
+    selectFilterInit = true;
+    // Close the menu when clicking elsewhere.
+    document.addEventListener('click', (e) => {
+      if (menu.classList.contains('hidden')) return;
+      if (menu.contains(e.target as Node) || e.target === btn) return;
+      menu.classList.add('hidden');
+    });
+  }
+}
+
+function buildSelectFilterMenu(menu: HTMLElement) {
+  menu.innerHTML = '';
+
+  const header = document.createElement('div');
+  header.className = 'select-filter-header';
+  header.textContent = 'Select all with timezone';
+  menu.appendChild(header);
+
+  // Group asset indices by their displayed timezone label.
+  const groups = new Map<string, number[]>();
+  assets.forEach((asset, i) => {
+    if (!asset.exifInfo?.dateTimeOriginal) return;
+    const label = tzLabelOf(asset);
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label)!.push(i);
+  });
+
+  if (groups.size === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'select-filter-empty';
+    empty.textContent = 'No timezones found';
+    menu.appendChild(empty);
+    return;
+  }
+
+  for (const label of [...groups.keys()].sort()) {
+    const indices = groups.get(label)!;
+
+    const item = document.createElement('button');
+    item.className = 'select-filter-item';
+
+    const name = document.createElement('span');
+    name.textContent = label;
+
+    const count = document.createElement('span');
+    count.className = 'select-filter-count';
+    count.textContent = String(indices.length);
+
+    item.append(name, count);
+    item.onclick = () => {
+      selected = new Set(indices);
+      lastClickedIndex = null;
+      menu.classList.add('hidden');
+      updateSelectionUI();
+    };
+    menu.appendChild(item);
+  }
 }
 
 function setupKeyboardShortcuts() {
@@ -939,7 +1131,7 @@ function showTimezoneModal(targetAssets: Asset[]) {
 }
 
 function resortAssets() {
-  assets.sort(compareByLocal);
+  assets.sort(compareByInstant);
 }
 
 function createPinZone(insertIndex: number): HTMLElement {
@@ -1012,6 +1204,17 @@ function createAssetCard(asset: Asset, index: number): HTMLElement {
 
   card.appendChild(img);
   card.appendChild(info);
+
+  // Per-card "⋮" menu (debug actions).
+  const menuBtn = document.createElement('button');
+  menuBtn.className = 'card-menu-btn';
+  menuBtn.textContent = '⋮';
+  menuBtn.title = 'More';
+  menuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    showCardMenu(menuBtn, asset);
+  });
+  card.appendChild(menuBtn);
 
   // Check for filename timestamp mismatch
   if (getFilenameMismatch(asset)) {
