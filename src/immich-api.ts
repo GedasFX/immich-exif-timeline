@@ -18,6 +18,9 @@ export interface ExifInfo {
   // Immich serializes dateTimeOriginal as a UTC instant; the real zone lives here
   // (IANA name like "Europe/Berlin" or an offset like "UTC+2"/"+02:00").
   timeZone: string | null;
+  // Free-text description; we persist the "timezone verified" marker here so it
+  // syncs across devices via Immich.
+  description: string | null;
 }
 
 export interface Asset {
@@ -84,6 +87,13 @@ export class ImmichApi {
     await this.request(`/assets/${assetId}`, {
       method: 'PUT',
       body: JSON.stringify({ dateTimeOriginal }),
+    });
+  }
+
+  async updateAssetDescription(assetId: string, description: string): Promise<void> {
+    await this.request(`/assets/${assetId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ description }),
     });
   }
 }

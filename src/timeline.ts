@@ -153,6 +153,8 @@ function buildDebugInfo(asset: Asset): string {
       utcInstant: isNaN(utcMs) ? null : new Date(utcMs).toISOString(),
     },
     label: { tzLabel: tzLabelOf(asset), inferredZone: inferZone(asset) },
+    description: asset.exifInfo?.description ?? null,
+    markedCorrect: isMarkedCorrect(asset),
     albumZones,
   }, null, 2);
 }
@@ -204,12 +206,13 @@ function showCardMenu(anchor: HTMLElement, asset: Asset) {
 
   const markItem = document.createElement('button');
   markItem.className = 'card-menu-item';
-  markItem.textContent = isMarkedCorrect(asset.id) ? 'Unmark timezone' : 'Mark timezone correct';
-  markItem.addEventListener('click', (e) => {
+  markItem.textContent = isMarkedCorrect(asset) ? 'Unmark timezone' : 'Mark timezone correct';
+  markItem.addEventListener('click', async (e) => {
     e.stopPropagation();
-    setMarkedCorrect(asset.id, !isMarkedCorrect(asset.id));
+    markItem.textContent = 'Saving...';
+    const ok = await setMarkedCorrect(asset, !isMarkedCorrect(asset));
     closeCardMenu();
-    renderGrid();
+    if (ok) renderGrid();
   });
   menu.appendChild(markItem);
 
@@ -428,20 +431,42 @@ function extractFilenameParts(filename: string): [number, number, number, number
   return null;
 }
 
-// --- "Mark as correct" suppression (persisted per asset id) -----------------
+// --- "Mark as correct" suppression -----------------------------------------
+//
+// Persisted in the asset's Immich description (a marker token) so it syncs
+// across devices. The description arrives in the album load, so it doubles as
+// the read source — no separate query or local cache needed.
 
-let markedCorrect: Set<string> = (() => {
-  try { return new Set(JSON.parse(localStorage.getItem('tz-marked-correct') || '[]')); }
-  catch { return new Set(); }
-})();
+const TZ_OK_MARKER = '[tz-ok]';
 
-function isMarkedCorrect(id: string): boolean {
-  return markedCorrect.has(id);
+function isMarkedCorrect(asset: Asset): boolean {
+  return (asset.exifInfo?.description ?? '').includes(TZ_OK_MARKER);
 }
 
-function setMarkedCorrect(id: string, value: boolean) {
-  if (value) markedCorrect.add(id); else markedCorrect.delete(id);
-  localStorage.setItem('tz-marked-correct', JSON.stringify([...markedCorrect]));
+function addMarker(desc: string): string {
+  if (desc.includes(TZ_OK_MARKER)) return desc;
+  return desc.trim() ? `${desc.trim()} ${TZ_OK_MARKER}` : TZ_OK_MARKER;
+}
+
+function removeMarker(desc: string): string {
+  return desc.split(TZ_OK_MARKER).join('').replace(/\s{2,}/g, ' ').trim();
+}
+
+/** Persist the marked-correct state to Immich (asset description). Updates the
+ *  in-memory asset on success; returns false (and alerts) on failure. */
+async function setMarkedCorrect(asset: Asset, value: boolean): Promise<boolean> {
+  const current = asset.exifInfo?.description ?? '';
+  if (isMarkedCorrect(asset) === value) return true;
+  const next = value ? addMarker(current) : removeMarker(current);
+  try {
+    await api.updateAssetDescription(asset.id, next);
+    if (asset.exifInfo) asset.exifInfo.description = next;
+    else asset.exifInfo = { dateTimeOriginal: null, make: null, model: null, latitude: null, longitude: null, timeZone: null, description: next };
+    return true;
+  } catch (err) {
+    alert(`Failed to update ${asset.originalFileName}: ${err}`);
+    return false;
+  }
 }
 
 export interface TzIssue {
@@ -461,7 +486,7 @@ export interface TzIssue {
  *      false warnings even when EXIF make/model is stripped.
  *  Returns null when consistent or manually marked correct. */
 function getTimezoneIssue(asset: Asset): TzIssue | null {
-  if (isMarkedCorrect(asset.id)) return null;
+  if (isMarkedCorrect(asset)) return null;
 
   const dt = asset.exifInfo?.dateTimeOriginal;
   if (!dt) return null;
@@ -517,7 +542,7 @@ function applyTzSuggestion(asset: Asset, issue: TzIssue) {
   } else {
     asset.exifInfo = {
       dateTimeOriginal: issue.suggestedIso, make: null, model: null,
-      latitude: null, longitude: null, timeZone: issue.suggestedZone,
+      latitude: null, longitude: null, timeZone: issue.suggestedZone, description: null,
     };
   }
 }
@@ -762,8 +787,14 @@ function getSelectedIssues(): { asset: Asset; issue: TzIssue }[] {
 }
 
 /** Mark every selected photo's timezone as correct (suppresses the warning). */
-function markSelectedCorrect() {
-  for (const i of selected) setMarkedCorrect(assets[i].id, true);
+async function markSelectedCorrect() {
+  const btn = document.getElementById('mark-correct-btn');
+  const targets = [...selected].map(i => assets[i]);
+  for (let i = 0; i < targets.length; i++) {
+    if (btn) btn.textContent = `Marking ${i + 1}/${targets.length}...`;
+    const ok = await setMarkedCorrect(targets[i], true);
+    if (!ok) break;
+  }
   selected.clear();
   renderGrid();
 }
@@ -913,7 +944,7 @@ function showQuickfixModal(asset: Asset) {
         asset.exifInfo.dateTimeOriginal = iso;
         asset.exifInfo.timeZone = zone;
       } else {
-        asset.exifInfo = { dateTimeOriginal: iso, make: null, model: null, latitude: null, longitude: null, timeZone: zone };
+        asset.exifInfo = { dateTimeOriginal: iso, make: null, model: null, latitude: null, longitude: null, timeZone: zone, description: null };
       }
       resortAssets();
       cleanup();
@@ -981,10 +1012,12 @@ function showQuickfixModal(asset: Asset) {
   const markBtn = document.createElement('button');
   markBtn.id = 'quickfix-mark-correct';
   markBtn.textContent = 'Mark as correct';
-  markBtn.onclick = () => {
-    setMarkedCorrect(asset.id, true);
-    cleanup();
-    renderGrid();
+  markBtn.onclick = async () => {
+    markBtn.textContent = 'Saving...';
+    markBtn.setAttribute('disabled', 'true');
+    const ok = await setMarkedCorrect(asset, true);
+    if (ok) { cleanup(); renderGrid(); }
+    else { markBtn.textContent = 'Mark as correct'; markBtn.removeAttribute('disabled'); }
   };
   buttonsEl.prepend(markBtn);
 
@@ -1290,15 +1323,15 @@ function createAssetCard(asset: Asset, index: number): HTMLElement {
       showQuickfixModal(asset);
     });
     card.appendChild(badge);
-  } else if (isMarkedCorrect(asset.id)) {
+  } else if (isMarkedCorrect(asset)) {
     const badge = document.createElement('div');
     badge.className = 'marked-badge';
     badge.title = 'Timezone marked correct — click to unmark';
     badge.textContent = '✓';
-    badge.addEventListener('click', (e) => {
+    badge.addEventListener('click', async (e) => {
       e.stopPropagation();
-      setMarkedCorrect(asset.id, false);
-      renderGrid();
+      const ok = await setMarkedCorrect(asset, false);
+      if (ok) renderGrid();
     });
     card.appendChild(badge);
   }

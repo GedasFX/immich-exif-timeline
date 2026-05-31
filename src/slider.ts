@@ -157,7 +157,7 @@ export function showSliderModal(
           asset.exifInfo.dateTimeOriginal = newTime;
           asset.exifInfo.timeZone = null; // offset now lives in dateTimeOriginal
         } else {
-          asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null, timeZone: null };
+          asset.exifInfo = { dateTimeOriginal: newTime, make: null, model: null, latitude: null, longitude: null, timeZone: null, description: null };
         }
 
         if (isMulti) {
