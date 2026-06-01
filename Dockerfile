@@ -3,7 +3,10 @@ FROM node:22-alpine AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci
+# npm install (not ci): the lockfile omits transitive optional deps of the
+# unused wasm rolldown fallback (@emnapi/core/runtime), which npm ci rejects.
+# install respects pinned versions and tolerates that gap.
+RUN npm install
 
 COPY . .
 RUN npm run build
