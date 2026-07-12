@@ -79,7 +79,9 @@ export class ImmichApi {
         assets: { items: Asset[]; nextPage: string | null };
       }>('/search/metadata', {
         method: 'POST',
-        body: JSON.stringify({ albumIds: [albumId], page, size: 250 }),
+        // withExif: metadata search omits exifInfo (dateTimeOriginal, timeZone,
+        // GPS) unless asked; without it every asset renders as "No date".
+        body: JSON.stringify({ albumIds: [albumId], page, size: 250, withExif: true }),
       });
       assets.push(...res.assets.items);
       if (!res.assets.nextPage) return assets;
