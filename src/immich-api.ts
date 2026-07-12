@@ -70,8 +70,21 @@ export class ImmichApi {
   }
 
   async getAlbumAssets(albumId: string): Promise<Asset[]> {
-    const album = await this.request<{ assets: Asset[] }>(`/albums/${albumId}`);
-    return album.assets;
+    // Immich v3 no longer embeds the `assets` array in GET /albums/{id}, so we
+    // enumerate an album's assets via metadata search (paginated) instead.
+    const assets: Asset[] = [];
+    let page = 1;
+    for (;;) {
+      const res = await this.request<{
+        assets: { items: Asset[]; nextPage: string | null };
+      }>('/search/metadata', {
+        method: 'POST',
+        body: JSON.stringify({ albumIds: [albumId], page, size: 250 }),
+      });
+      assets.push(...res.assets.items);
+      if (!res.assets.nextPage) return assets;
+      page += 1;
+    }
   }
 
   async getThumbnailUrl(assetId: string): Promise<string> {
