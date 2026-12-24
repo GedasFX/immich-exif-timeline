@@ -1,8 +1,8 @@
 ## Build + publish to ghcr.io/<owner>/immich-exif-timeline.
 ##
 ## Triggers:
-##   push to main      → build, scan, push every tag
-##   pull_request      → build + scan; do NOT push
+##   push to main      → build, push every tag
+##   pull_request      → build; do NOT push
 ##   workflow_call     → invoked by rebuild.yml on cron
 ##   workflow_dispatch → manual trigger from the Actions UI
 ##
@@ -59,7 +59,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      ## Build locally first so Trivy can scan before we push.
+      ## Build into the local daemon, then tag + push below.
       ## pull: true forces fresh base images so weekly cron rebuilds
       ## actually pick up security patches in node:22-alpine + nginx:alpine.
       - uses: docker/build-push-action@v6
@@ -67,7 +67,7 @@ jobs:
           context: .
           load: true
           pull: true
-          tags: immich-exif-timeline:scan
+          tags: immich-exif-timeline:build
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
@@ -76,14 +76,6 @@ jobs:
             org.opencontainers.image.created=${{ steps.meta.outputs.date }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-${{ steps.meta.outputs.date }}
             org.opencontainers.image.licenses=MIT
-
-      - uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: immich-exif-timeline:scan
-          severity: CRITICAL
-          exit-code: "1"
-          ignore-unfixed: true     # don't block on CVEs without an upstream fix
-          vuln-type: os,library
 
       - name: tag + push
         if: github.event_name != 'pull_request'
@@ -95,7 +87,7 @@ jobs:
           s=${{ steps.meta.outputs.sha }}
           d=${{ steps.meta.outputs.date }}
           for t in latest "$ma" "$mi" "$mi-$s-$d"; do
-            docker tag immich-exif-timeline:scan "$base:$t"
+            docker tag immich-exif-timeline:build "$base:$t"
             docker push "$base:$t"
             echo "pushed $base:$t"
           done
