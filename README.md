@@ -19,6 +19,6 @@ https://github.com/user-attachments/assets/2b0acd16-a55b-4026-93c9-0c480d443777
 
 ## Setup
 
-1. Set `IMMICH_URL` in `.env`
+1. Set `IMMICH_URL` in `.env` (Immich 4 or later)
 2. `npm install && npm run dev`
 3. Open the app, paste your Immich API key (needs `asset.read`, `asset.view`, `asset.update`, `album.read` scopes)

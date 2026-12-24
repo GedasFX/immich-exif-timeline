@@ -100,14 +100,14 @@ export class ImmichApi {
 
   async updateAssetTimestamp(assetId: string, dateTimeOriginal: string): Promise<void> {
     await this.request(`/assets/${assetId}`, {
-      method: 'PUT',
+      method: 'PATCH',
       body: JSON.stringify({ dateTimeOriginal }),
     });
   }
 
   async updateAssetDescription(assetId: string, description: string): Promise<void> {
     await this.request(`/assets/${assetId}`, {
-      method: 'PUT',
+      method: 'PATCH',
       body: JSON.stringify({ description }),
     });
   }
